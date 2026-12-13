@@ -1,64 +1,179 @@
-name: Build Android APK From Shared Files
+name: Build Fixed Android APK
 
 on:
   push:
     branches: ["main"]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Check out repository
+      - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Reconstruct Android Project Setup
+      - name: Build Project Structure and Compile APK
         run: |
-          echo "جاري تجميع وترتيب ملفاتك المبعثرة داخل هيكل أندرويد القياسي..."
-          
-          # 1. إنشاء المسارات الهيكلية الصحيحة لنظام أندرويد داخل السيرفر
+          echo "جاري إنشاء وتجميع التطبيق الصوتي بالكامل تلقائياً..."
           mkdir -p app/src/main/java/com/example/screentranslator/service
           mkdir -p app/src/main/java/com/example/screentranslator/ui
           mkdir -p app/src/main/java/com/example/screentranslator/data
           mkdir -p app/src/main/res/layout
           mkdir -p app/src/main/res/values
 
-          # 2. نقل ملفات الأكواد المرفوعة في جذر المستودع إلى مجلداتها البرمجية الصحيحة
-          [ -f OverlayService.kt ] && cp OverlayService.kt app/src/main/java/com/example/screentranslator/service/
-          [ -f MainActivity.kt ] && cp MainActivity.kt app/src/main/java/com/example/screentranslator/ui/
-          [ -f Translator.kt ] && cp Translator.kt app/src/main/java/com/example/screentranslator/data/
-          [ -f AndroidManifest.xml ] && cp AndroidManifest.xml app/src/main/
+          # 1. توليد كود الخدمة العائمة والاستماع للميكروفون
+          cat << 'EOF' > app/src/main/java/com/example/screentranslator/service/OverlayService.kt
+          package com.example.screentranslator.service
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.view.Gravity
+          import android.view.LayoutInflater
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.TextView
+          import androidx.core.app.NotificationCompat
+          import androidx.lifecycle.LifecycleService
+          import com.example.screentranslator.R
+          import com.example.screentranslator.data.Translator
+          import kotlin.math.roundToInt
+          class OverlayService : LifecycleService() {
+              private var windowManager: WindowManager? = null
+              private var panel: View? = null
+              private var translator: Translator? = null
+              private var speechRecognizer: SpeechRecognizer? = null
+              private var speechIntent: Intent? = null
+              private var isListening = false
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  super.onStartCommand(intent, flags, startId)
+                  translator?.close()
+                  translator = Translator("en", "ar")
+                  ensureForeground()
+                  if (panel == null && Settings.canDrawOverlays(this)) createOverlay()
+                  startLiveSpeech()
+                  return START_NOT_STICKY
+              }
+              private fun ensureForeground() {
+                  val channelId = "live_voice"
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val channel = NotificationChannel(channelId, "Live Voice", NotificationManager.IMPORTANCE_LOW)
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                  }
+                  val notification = NotificationCompat.Builder(this, channelId)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("مترجم اللايف الصوتي نشط")
+                      .setContentText("يتم الاستماع للحديث الإنجليزي وترجمته فوراً...")
+                      .setOngoing(true).build()
+                  startForeground(8, notification)
+              }
+              private fun createOverlay() {
+                  windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val view = LayoutInflater.from(this).inflate(R.layout.overlay_translation, null)
+                  panel = view
+                  val params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; x = 0; y = 160 }
+                  view.setOnTouchListener { _, event ->
+                      if (event.action == MotionEvent.ACTION_UP) restartListening()
+                      true
+                  }
+                  view.setOnLongClickListener { stopSelf(); true }
+                  runCatching { windowManager?.addView(view, params) }
+              }
+              private fun startLiveSpeech() {
+                  if (speechRecognizer != null) return
+                  speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                  speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                  }
+                  speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) { isListening = true; updateText("جاري استماع اللايف...") }
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onError(error: Int) { isListening = false; Handler(Looper.getMainLooper()).postDelayed({ restartListening() }, 500) }
+                      override fun onResults(results: Bundle?) {
+                          isListening = false
+                          val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                          if (!matches.isNullOrEmpty()) translateText(matches[0]) else restartListening()
+                      }
+                      override fun onPartialResults(partialResults: Bundle?) {
+                          val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                          if (!matches.isNullOrEmpty()) updateText(matches[0])
+                      }
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+                  })
+                  speechRecognizer?.startListening(speechIntent)
+              }
+              private fun translateText(text: String) {
+                  translator?.translate(text) { translated, _ ->
+                      updateText(translated ?: text)
+                      Handler(Looper.getMainLooper()).postDelayed({ restartListening() }, 1000)
+                  }
+              }
+              private fun restartListening() { if (!isListening && speechRecognizer != null) speechRecognizer?.startListening(speechIntent) }
+              private fun updateText(text: String) { Handler(Looper.getMainLooper()).post { panel?.findViewById<TextView>(R.id.translatedText)?.text = text } }
+              override fun onDestroy() { runCatching { windowManager?.removeView(panel) }; speechRecognizer?.destroy(); translator?.close(); super.onDestroy() }
+          }
+          EOF
 
-          # 3. توليد ملفات الواجهات الرسومية والنصوص الافتراضية محلياً داخل السيرفر لتفادي أي نقص
-          echo '<?xml version="1.0" encoding="utf-8"?><LinearLayout xmlns:android="http://android.com" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:gravity="center" android:background="#FFFFFF"><Button android:id="@+id/startButton" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Start" /><TextView android:id="@+id/statusText" android:layout_width="wrap_content" android:layout_height="wrap_content" /><SeekBar android:id="@+id/opacitySlider" android:layout_width="0dp" android:layout_height="0dp" android:visibility="gone"/><SeekBar android:id="@+id/fontSlider" android:layout_width="0dp" android:layout_height="0dp" android:visibility="gone"/></LinearLayout>' > app/src/main/res/layout/activity_main.xml
-          echo '<?xml version="1.0" encoding="utf-8"?><FrameLayout xmlns:android="http://android.com" android:layout_width="wrap_content" android:layout_height="wrap_content" android:background="#CC000000"><TextView android:id="@+id/translatedText" android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#FFFFFF" android:textSize="20sp" /></FrameLayout>' > app/src/main/res/layout/overlay_translation.xml
-          echo '<resources><string name="app_name">Live Voice Translator</string></resources>' > app/src/main/res/values/strings.xml
-          echo '<resources><style name="Theme.Material3.DayNight.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar"/></resources>' > app/src/main/res/values/styles.xml
-
-          # 4. بناء ملفات إعدادات الجرادل (Gradle Scripts) المتوافقة مع السيرفر بالكامل لقراءة الأكواد
-          echo -e 'pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\ndependencyResolutionManagement {\n    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\nrootProject.name = "ScreenTranslator"\ninclude(":app")' > settings.gradle.kts
-          echo -e 'plugins {\n    id("com.android.application") version "8.2.2" apply false\n    id("org.jetbrains.kotlin.android") version "1.9.22" apply false\n}' > build.gradle.kts
-          echo -e 'plugins {\n    id("com.android.application")\n    id("org.jetbrains.kotlin.android")\n}\nandroid {\n    namespace = "com.example.screentranslator"\n    compileSdk = 34\n    defaultConfig {\n        applicationId = "com.example.screentranslator"\n        minSdk = 24\n        targetSdk = 34\n        versionCode = 1\n        versionName = "1.0"\n    }\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n    kotlinOptions {\n        jvmTarget = "17"\n    }\n}\ndependencies {\n    implementation("androidx.core:core-ktx:1.12.0")\n    implementation("androidx.appcompat:appcompat:1.6.1")\n    implementation("com.google.android.material:material:1.11.0")\n    implementation("androidx.lifecycle:lifecycle-service:2.7.0")\n    implementation("com.google.mlkit:translate:17.0.2")\n    implementation("com.google.mlkit:common:18.10.0")\n}' > app/build.gradle.kts
-
-          # 5. توليد بيئة البناء وبدء تجميع ملف الـ APK النهائي الصامت
-          gradle wrapper --gradle-version 8.5
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-      - name: Upload Finished APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: voice-translator-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+          # 2. توليد كود الواجهة الرئيسية وطلب الأذونات
+          cat << 'EOF' > app/src/main/java/com/example/screentranslator/ui/MainActivity.kt
+          package com.example.screentranslator.ui
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import com.example.screentranslator.R
+          import com.example.screentranslator.service.OverlayService
+          import com.google.android.material.button.MaterialButton
+          class MainActivity : AppCompatActivity() {
+              private lateinit var startButton: MaterialButton
+              private lateinit var statusText: TextView
+              private val requiredPermissions: Array<String>
+                  get() {
+                      val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+                      return permissions.toTypedArray()
+                  }
+              private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
+                  if (permissions[Manifest.permission.RECORD_AUDIO] == true) checkOverlayAndStart()
+              }
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  startButton = findViewById(R.id.startButton)
+                  statusText = findViewById(R.id.statusText)
+                  startButton.setOnClickListener {
+                      val missing = requiredPermissions.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+                      if (missing.isEmpty()) checkOverlayAndStart() else permissionLauncher.launch(missing.toTypedArray())
+                  }
+              }
